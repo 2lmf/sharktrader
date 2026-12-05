@@ -233,7 +233,8 @@ async function checkBridgeStatus() {
                 if (total <= 0) return;
 
                 // 1. Tradeable stablecoins — only FREE balance (not locked in open orders)
-                if (['USDC', 'USDT', 'BUSD', 'DAI'].includes(b.asset)) {
+                // Nalozi idu na *-USDC parove, pa se za trading broji samo USDC
+                if (b.asset === 'USDC') {
                     totalCash += free;
                 }
                 // 2. USD fiat — prikaži ali ne trguj
@@ -250,6 +251,7 @@ async function checkBridgeStatus() {
             });
 
             state.balance = totalCash;
+            state.liveBalanceSynced = true;
             state.fiatBalance = totalFiat;
             state.holdings = realHoldings;
 
@@ -261,6 +263,9 @@ async function checkBridgeStatus() {
             // UI Update
             updateUI();
             renderHoldings();
+        } else if (state.liveMode) {
+            // Bridge odgovorio greškom — ne vjeruj starom balansu
+            state.liveBalanceSynced = false;
         } else if (!state.liveMode) {
             // Restore virtual state if bridge is dead
             state.balance = parseFloat(localStorage.getItem('SHARK_WALLET')) || CONFIG.INITIAL_BALANCE;
@@ -268,6 +273,7 @@ async function checkBridgeStatus() {
         }
     } catch (e) {
         state.bridgeConnected = false;
+        state.liveBalanceSynced = false;
         console.error("DEBUG - CONNECTION ERROR:", e);
         console.error("DEBUG - SOURCE URL:", state.bridgeUrl);
 
@@ -380,10 +386,6 @@ function initTradeModal() {
 }
 
 function openTradeModal(symbol, type) {
-    if (symbol === 'ADAUSDC' && type === 'sell') {
-        alert('Prodaja Cardano (ADA) je zabranjena.\nMožeš ga samo kupovati.');
-        return;
-    }
     const modal = document.getElementById('tradeModal');
     const title = document.getElementById('modalTitle');
     activeTrade = { symbol, type };
@@ -610,9 +612,25 @@ function updatePriceCards() {
 
 // --- AI BRAIN (AUTO-TRADE) ---
 let lastTradeTime = 0;
+
+// Nakon auto prodaje kovanica se ne kupuje ponovno 6 h. Bez ovoga bot u padu tržišta
+// kupi (pad = "entry") pa odmah proda (24h pad < stop loss) — u krug, svaki ciklus plaća fee i spread.
+const REBUY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+let lastAutoSell = {};
+try { lastAutoSell = JSON.parse(localStorage.getItem('SHARK_LAST_AUTOSELL')) || {}; } catch (e) { lastAutoSell = {}; }
+function markAutoSell(symbol) {
+    lastAutoSell[symbol] = Date.now();
+    try { localStorage.setItem('SHARK_LAST_AUTOSELL', JSON.stringify(lastAutoSell)); } catch (e) { /* nema storagea */ }
+}
+function inRebuyCooldown(symbol) {
+    return Date.now() - (lastAutoSell[symbol] || 0) < REBUY_COOLDOWN_MS;
+}
+
 async function runAutoTradeAgent() {
     const now = Date.now();
     if (now - lastTradeTime < 10000) return; // limit trade rate
+    // LIVE: nikad ne trguj na zastarjelom/virtualnom balansu — samo nakon uspješnog OKX sync-a
+    if (state.liveMode && (!state.bridgeConnected || !state.liveBalanceSynced)) return;
 
     const fngValue = state.marketWisdom?.fng?.value || 50;
 
@@ -630,7 +648,8 @@ async function runAutoTradeAgent() {
 
                 if (state.balance >= minBalance) {
                     const currentHolding = state.holdings[symbol] || 0;
-                    if (currentHolding < 0.0001) {
+                    // ne kupuj ono što bi odmah okinulo HYPER STOP LOSS (-15%) ili je nedavno prodano
+                    if (currentHolding < 0.0001 && coin.change > -15 && !inRebuyCooldown(symbol)) {
                         state.balance -= tradeAmount;
                         await autoExecuteTrade(symbol, 'buy', tradeAmount, "HYPER PANIC BUY");
                         lastTradeTime = now;
@@ -691,7 +710,8 @@ async function runAutoTradeAgent() {
         // Buying logic
         if (coin.change <= entryThreshold && sentiment >= 45 && state.balance >= minBalance) {
             const currentHolding = state.holdings[symbol] || 0;
-            if (currentHolding < 0.0001) {
+            // ne kupuj ono što bi odmah okinulo STOP LOSS ili je nedavno prodano
+            if (currentHolding < 0.0001 && coin.change > SHARK_AI.STOP_LOSS && !inRebuyCooldown(symbol)) {
                 state.balance -= tradeAmount;
                 await autoExecuteTrade(symbol, 'buy', tradeAmount, `${currentMode.label} ENTRY`);
                 lastTradeTime = now;
@@ -718,10 +738,7 @@ async function runAutoTradeAgent() {
 }
 
 async function autoExecuteTrade(symbol, type, amountUSDC, reason = "") {
-    if (symbol === 'ADAUSDC' && type === 'sell') {
-        logAction(`BLOKIRANO: Prodaja Cardano (ADA) je zabranjena — samo kupnja je dozvoljena.`, "WARN");
-        return;
-    }
+    if (type === 'sell') markAutoSell(symbol);
     const price = state.prices[symbol].price;
     const fee = amountUSDC * CONFIG.OKX_FEE;
 
